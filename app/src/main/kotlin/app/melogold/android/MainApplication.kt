@@ -114,13 +114,13 @@ import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.okhttp.OkHttp
-import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import okhttp3.Dispatcher
+import java.io.File
 
 // Viewmodel in order to avoid recreating the entire Player state (WORKAROUND)
 class MainViewModel : ViewModel() {
@@ -364,6 +364,11 @@ class MainActivity : ComponentActivity() {
         removeOnNewIntentListener(::handleIntent)
     }
 
+    override fun onPause() {
+        vm.binder?.prepareForBackground()
+        super.onPause()
+    }
+
     override fun onStop() {
         unbindService(serviceConnection)
         super.onStop()
@@ -378,7 +383,6 @@ private class ShellHandles(
 val LocalPlayerServiceBinder = staticCompositionLocalOf<PlayerService.Binder?> { null }
 val LocalPlayerAwareWindowInsets =
     compositionLocalOf<WindowInsets> { error("No player insets provided") }
-
 
 private const val LYRICS_RECHECK = "lyricsRecheck1"
 class MainApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {

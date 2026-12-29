@@ -13,10 +13,10 @@ import android.media.audiofx.LoudnessEnhancer
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.Uri
-import android.os.Binder as AndroidBinder
+import android.os.Build
 import android.os.Bundle
-import android.os.IBinder
 import android.os.Handler
+import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.text.format.DateUtils
@@ -37,8 +37,8 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
-import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.common.util.BitmapLoader
@@ -75,26 +75,23 @@ import androidx.media3.session.MediaSessionService
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
-import com.google.common.util.concurrent.Futures
-import com.google.common.util.concurrent.ListenableFuture
-import com.google.common.util.concurrent.SettableFuture
 import app.melogold.android.Database
 import app.melogold.android.Dependencies
 import app.melogold.android.MainActivity
 import app.melogold.android.MainApplication
 import app.melogold.android.R
 import app.melogold.android.data.downloads.ChunkedDataSource
-import app.melogold.android.data.repo.applyingHidden
-import app.melogold.android.data.repo.pendingMutations
 import app.melogold.android.data.lyrics.LyricsPins
 import app.melogold.android.data.lyrics.PIN_AFTER_MS
 import app.melogold.android.data.overrides.TrackOverrides
 import app.melogold.android.data.overrides.withOverride
-import app.melogold.android.models.TrackOverride
+import app.melogold.android.data.repo.applyingHidden
+import app.melogold.android.data.repo.pendingMutations
 import app.melogold.android.models.Event
 import app.melogold.android.models.Format
 import app.melogold.android.models.QueuedMediaItem
 import app.melogold.android.models.Song
+import app.melogold.android.models.TrackOverride
 import app.melogold.android.playback.session.VoiceQueryResolver
 import app.melogold.android.preferences.AppearancePreferences
 import app.melogold.android.preferences.DataPreferences
@@ -109,6 +106,7 @@ import app.melogold.android.utils.YouTubeDLResponse
 import app.melogold.android.utils.YouTubeRadio
 import app.melogold.android.utils.activityPendingIntent
 import app.melogold.android.utils.asDataSource
+import app.melogold.android.utils.centerSquare
 import app.melogold.android.utils.defaultDataSource
 import app.melogold.android.utils.findCause
 import app.melogold.android.utils.findNextMediaItemById
@@ -119,7 +117,6 @@ import app.melogold.android.utils.get
 import app.melogold.android.utils.handleUnknownErrors
 import app.melogold.android.utils.mediaItems
 import app.melogold.android.utils.shouldBePlaying
-import app.melogold.android.utils.centerSquare
 import app.melogold.android.utils.squareThumbnail
 import app.melogold.android.utils.timer
 import app.melogold.android.utils.toast
@@ -145,11 +142,9 @@ import coil3.imageLoader
 import coil3.request.ImageRequest
 import coil3.request.allowHardware
 import coil3.toBitmap
-import java.util.UUID
-import java.io.IOException
-import kotlin.math.roundToInt
-import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.seconds
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.SettableFuture
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -179,6 +174,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
+import java.io.IOException
+import java.util.UUID
+import kotlin.math.roundToInt
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import android.os.Binder as AndroidBinder
 
 const val LOCAL_KEY_PREFIX = "local:"
 private const val TAG = "PlayerService"
@@ -241,6 +242,10 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
     private var audioManager: AudioManager? = null
     private var audioDeviceCallback: AudioDeviceCallback? = null
 
+    private val audioWatch = if (isAtLeastAndroid17 && Build.MANUFACTURER.equals("samsung", ignoreCase = true)) {
+        BackgroundAudioWatch()
+    } else null
+
     private var loudnessEnhancer: LoudnessEnhancer? = null
 
     private val binder = Binder()
@@ -276,9 +281,12 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
             // The bars and the living backdrop are not seen in the background: no analysis of the sound there (0037)
             audioLevels.active = visible
             spectrumTap.appVisible = visible
+            if (visible) audioWatch?.reset(newPlayback = true)
+            scheduleAudioCheck()
             logState(if (visible) "App on the screen" else "App in the background")
         }
-        if (event != Lifecycle.Event.ON_START || !foregroundRefused) return@LifecycleEventObserver
+        if (event != Lifecycle.Event.ON_START) return@LifecycleEventObserver
+        if (!foregroundRefused && !resumeWhenVisible) return@LifecycleEventObserver
         foregroundRefused = false
         if (resumeWhenVisible) {
             resumeWhenVisible = false
@@ -514,8 +522,55 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
                 "suppressed=${player.playbackSuppressionReason} at=${player.currentPosition / 1000}s " +
                 "foreground=${if (isAtLeastAndroid10) foregroundServiceType else -1} " +
                 "importance=${process.importance} screen=${power?.isInteractive} idle=$idle " +
-                "item=${player.currentMediaItem?.mediaId}"
+                "item=${player.currentMediaItem?.mediaId}" +
+                if (audioWatch != null) " musicActive=${musicOutputActive()} volume=${player.volume}" else ""
         )
+    }
+
+    private fun scheduleAudioCheck() {
+        val watch = audioWatch ?: return
+        handler.removeCallbacks(checkAudio)
+        if (player.isPlaying && !isAppVisible && !watch.done && player.isCurrentMediaItemSeekable &&
+            !player.isCurrentMediaItemLive
+        ) {
+            handler.postDelayed(checkAudio, BackgroundAudioWatch.INTERVAL_MS)
+        }
+    }
+
+    // AudioPlaybackConfiguration identifies neither the app nor the reason for a mute. A call, zero
+    // stream volume or a crossfade must never be treated as Android silencing background playback.
+    private fun musicOutputActive(): Boolean? = runCatching {
+        if (!isAtLeastAndroid17 || player.volume < 1f) return null
+        val audio = getSystemService<AudioManager>() ?: return null
+        if (audio.mode != AudioManager.MODE_NORMAL || audio.isStreamMute(AudioManager.STREAM_MUSIC) ||
+            audio.getStreamVolume(AudioManager.STREAM_MUSIC) == 0
+        ) return null
+        audio.activePlaybackConfigurations.any {
+            it.audioAttributes.usage == C.USAGE_MEDIA && it.audioAttributes.contentType == C.AUDIO_CONTENT_TYPE_MUSIC
+        }
+    }.getOrNull()
+
+    private val checkAudio = Runnable {
+        val watch = audioWatch ?: return@Runnable
+        if (!player.isPlaying || isAppVisible) return@Runnable
+        val active = musicOutputActive()
+        when (val action = watch.sample(player.currentPosition, active)) {
+            is BackgroundAudioWatch.Action.Seek -> {
+                logState("Restoring background audio (musicActive=$active, seekTo=${action.positionMs}ms)")
+                // Media3 re-posts the mediaPlayback foreground notification. Seeking flushes the audio
+                // sink and creates a fresh AudioTrack without replacing the queue or forcing play().
+                triggerNotificationUpdate()
+                player.seekTo(action.positionMs)
+            }
+
+            BackgroundAudioWatch.Action.Pause -> {
+                logState("Background audio still missing after restarting the output")
+                pauseUntilVisible()
+            }
+
+            null -> Unit
+        }
+        scheduleAudioCheck()
     }
 
     override fun onIsPlayingChanged(isPlaying: Boolean) = logState(if (isPlaying) "Plays" else "Stopped playing")
@@ -547,6 +602,7 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
 
             networkWait.clear()
             handler.removeCallbacks(heartbeat)
+            handler.removeCallbacks(checkAudio)
             networkCallback?.let { callback ->
                 runCatching { getSystemService<ConnectivityManager>()?.unregisterNetworkCallback(callback) }
             }
@@ -976,6 +1032,20 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
     }
 
     override fun onEvents(player: Player, events: Player.Events) {
+        if (audioWatch != null) {
+            val newPlayback = events.containsAny(
+                Player.EVENT_MEDIA_ITEM_TRANSITION,
+                Player.EVENT_PLAY_WHEN_READY_CHANGED
+            )
+            val interrupted = events.containsAny(
+                Player.EVENT_IS_PLAYING_CHANGED,
+                Player.EVENT_POSITION_DISCONTINUITY
+            )
+            if (newPlayback || interrupted) {
+                audioWatch.reset(newPlayback)
+                scheduleAudioCheck()
+            }
+        }
         if (player.playbackState == Player.STATE_READY) {
             failedInARow = 0
             networkWait.clear()
@@ -1029,6 +1099,10 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
             TAG,
             "Android 17 would silence the background audio without a foreground: pausing ${player.currentMediaItem?.mediaId}"
         )
+        pauseUntilVisible()
+    }
+
+    private fun pauseUntilVisible() {
         resumeWhenVisible = true
         player.pause()
         ServiceNotifications.backgroundPause.sendNotification(this) {
@@ -1102,6 +1176,17 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
 
     @Stable
     inner class Binder : AndroidBinder() {
+        /** The activity is still visible here. ProcessLifecycleOwner.ON_STOP would be too late (tasks/0038). */
+        internal fun prepareForBackground() {
+            val watch = audioWatch ?: return
+            if (!player.shouldBePlaying || player.playbackState == Player.STATE_IDLE ||
+                player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+            ) return
+            triggerNotificationUpdate()
+            watch.reset()
+            if (player.isPlaying) watch.sample(player.currentPosition, musicOutputActive())
+        }
+
         val player: ExoPlayer
             get() = this@PlayerService.player
 
