@@ -51,6 +51,7 @@ import androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.Cache
 import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.ContentMetadata
 import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
 import androidx.media3.datasource.cache.NoOpCacheEvictor
 import androidx.media3.datasource.cache.SimpleCache
@@ -81,6 +82,7 @@ import app.melogold.android.MainActivity
 import app.melogold.android.MainApplication
 import app.melogold.android.R
 import app.melogold.android.data.downloads.ChunkedDataSource
+import app.melogold.android.data.downloads.DOWNLOAD_CHUNK_BYTES
 import app.melogold.android.data.lyrics.LyricsPins
 import app.melogold.android.data.lyrics.PIN_AFTER_MS
 import app.melogold.android.data.overrides.TrackOverrides
@@ -516,12 +518,16 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
             isAtLeastAndroid13 && power?.isDeviceLightIdleMode == true -> "light"
             else -> "no"
         }
+        // A prematurely ended WebM stream can still report playing=true and a full buffer (0039).
+        val counters = player.audioDecoderCounters
+        counters?.ensureUpdated()
         Log.i(
             TAG,
             "$what: playing=${player.isPlaying} playWhenReady=${player.playWhenReady} state=${player.playbackState} " +
                 "suppressed=${player.playbackSuppressionReason} at=${player.currentPosition / 1000}s " +
                 "foreground=${if (isAtLeastAndroid10) foregroundServiceType else -1} " +
                 "importance=${process.importance} screen=${power?.isInteractive} idle=$idle " +
+                "audioBuffers=${counters?.renderedOutputBufferCount} bufferedMs=${player.bufferedPosition} " +
                 "item=${player.currentMediaItem?.mediaId}" +
                 if (audioWatch != null) " musicActive=${musicOutputActive()} volume=${player.volume}" else ""
         )
@@ -1120,22 +1126,16 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
 
     private fun createMediaSourceFactory(tailItem: MediaItem? = null) = DefaultMediaSourceFactory(
         /* dataSourceFactory = */
-        // Downloads first, read-only: a downloaded track plays without a network (REWRITE §4.7.2)
-        CacheDataSource.Factory()
-            .setCache((application as MainApplication).container.downloads.cache)
-            .setCacheWriteDataSinkFactory(null)
-            .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-            .setUpstreamDataSourceFactory(
-                createYouTubeDataSourceResolverFactory(
-                    findMediaItem = { videoId ->
-                        withContext(Dispatchers.Main) {
-                            tailItem?.takeIf { it.mediaId == videoId } ?: player.findNextMediaItemById(videoId)
-                        }
-                    },
-                    context = applicationContext,
-                    cache = cache
-                )
-            ),
+        createYouTubeDataSourceResolverFactory(
+            context = applicationContext,
+            cache = cache,
+            downloadsCache = (application as MainApplication).container.downloads.cache,
+            findMediaItem = { videoId ->
+                withContext(Dispatchers.Main) {
+                    tailItem?.takeIf { it.mediaId == videoId } ?: player.findNextMediaItemById(videoId)
+                }
+            }
+        ),
         /* extractorsFactory = */
         DefaultExtractorsFactory()
     ).setLoadErrorHandlingPolicy(
@@ -1506,8 +1506,8 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
         }
 
         /**
-         * Resolves a video id into its stream. With [cache], what it reads is cached there; without
-         * one (downloads, which have a cache of their own) it reads the network only.
+         * Playback reads [downloadsCache] first, then [cache], then the network. The downloader
+         * and file export supply their own caches and only need the network source.
          */
         @Suppress("CyclomaticComplexMethod")
         fun createYouTubeDataSourceResolverFactory(
@@ -1516,66 +1516,27 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
             chunkLength: Long? = DEFAULT_CHUNK_LENGTH,
             findMediaItem: suspend (videoId: String) -> MediaItem? = { null },
             uriCache: UriCache<String, StreamMeta> = UriCache(),
+            downloadsCache: Cache? = null,
             background: Boolean = false,
             onBotCheck: () -> Unit = {}
-        ): DataSource.Factory = ResolvingDataSource.Factory(
-            cache?.let {
-                ConditionalCacheDataSourceFactory(
-                    cacheDataSourceFactory = it.asDataSource,
-                    upstreamDataSourceFactory = context.defaultDataSource,
-                    shouldCache = { spec -> !spec.isLocal }
-                )
-            } ?: ChunkedDataSource.Factory(context.defaultDataSource)
-        ) { dataSpec ->
-            val mediaId = dataSpec.key?.removePrefix("https://youtube.com/watch?v=")
-                ?: error("A key must be set")
-
-            fun DataSpec.ranged(contentLength: Long?) = contentLength?.let {
-                if (chunkLength == null) return@let null
-
-                val start = dataSpec.uriPositionOffset
-                val length = (contentLength - start).coerceAtMost(chunkLength)
-                val rangeText = "$start-${start + length}"
-
-                this.subrange(start, length)
-                    .withAdditionalHeaders(mapOf("Range" to "bytes=$rangeText"))
-            } ?: this
-
-            // The chunk from here, or what is left of the file: the last chunk of a cached track is shorter, and
-            // without this it would be asked of the network (resolving the stream again) although it is cached
-            val cachedChunk = if (chunkLength != null && cache != null && !dataSpec.isLocal) {
-                Database.contentLengthNow(mediaId)
-                    ?.let { total -> (total - dataSpec.position).coerceIn(0L, chunkLength) }
-                    ?.takeIf { it > 0 }
-                    ?: chunkLength
-            } else chunkLength
-
-            if (
-                dataSpec.isLocal || (
-                    cachedChunk != null && cache != null && cache.isCached(
-                        /* key = */
-                        mediaId,
-                        /* position = */
-                        dataSpec.position,
-                        /* length = */
-                        cachedChunk
-                    )
-                    )
-            ) {
-                // Only the cached chunk: past it the cache would ask the network for the video id
-                // itself, which is no address (a local file of that name, "open failed: ENOENT")
-                if (dataSpec.isLocal || cachedChunk == null) dataSpec
-                else dataSpec.subrange(
-                    0,
-                    if (dataSpec.length == C.LENGTH_UNSET.toLong()) cachedChunk else minOf(dataSpec.length, cachedChunk)
-                )
-            } else {
-                uriCache[mediaId]?.takeUnless { it.uri.isExpiring() }?.let { cachedUri ->
-                    dataSpec
-                        .withUri(cachedUri.uri)
-                        .withMediaUserAgent(cachedUri.meta.userAgent)
-                        .ranged(cachedUri.meta.contentLength)
-                } ?: run {
+        ): DataSource.Factory {
+            // HTTP ranges are a transport detail. CacheDataSource and the extractor must see a
+            // single stream: EOF between two WebM elements is a valid end of track (tasks/0039).
+            val http = context.defaultDataSource
+            val ranges = ChunkedDataSource.Factory(
+                http.handleUnknownErrors { error ->
+                    // This includes later requests opened by read(), e.g. a 403 after the first MiB.
+                    uriCache.clear()
+                    renewSessionAfterRefusal(error)
+                },
+                chunkLength ?: DOWNLOAD_CHUNK_BYTES
+            )
+            val network = ResolvingDataSource.Factory(ranges) { dataSpec ->
+                val mediaId = dataSpec.mediaId
+                val cached = uriCache[mediaId]?.takeUnless { it.uri.isExpiring() }
+                if (cached != null) {
+                    dataSpec.forStream(cached.uri, cached.meta)
+                } else {
                     // One request of a stream client; yt-dlp (four or five requests) only when none of them gave
                     // a stream for a reason other than the bot check
                     val reasons = mutableListOf<String>()
@@ -1621,25 +1582,48 @@ class PlayerService : MediaSessionService(), Player.Listener, PlaybackStatsListe
                         }
                     }
 
-                    uriCache.push(
-                        key = mediaId,
-                        meta = StreamMeta(stream.contentLength, stream.userAgent),
-                        uri = stream.uri
-                    )
-
-                    dataSpec
-                        .withUri(stream.uri)
-                        .withMediaUserAgent(stream.userAgent)
-                        .ranged(stream.contentLength)
+                    val meta = StreamMeta(stream.contentLength, stream.userAgent)
+                    uriCache.push(mediaId, meta, stream.uri)
+                    dataSpec.forStream(stream.uri, meta)
                 }
+            }.handleUnknownErrors()
+            if (cache == null) return network
+
+            // Resolve a URL only when the cache actually has a hole, even on a seek mid-track.
+            val playerSource = cache.asDataSource.setUpstreamDataSourceFactory(network)
+            val source = downloadsCache?.asDataSource
+                ?.setCacheWriteDataSinkFactory(null)
+                ?.setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+                ?.setUpstreamDataSourceFactory(playerSource) ?: playerSource
+            val cached = ResolvingDataSource.Factory(source) { spec ->
+                spec.withCachedLength(cache, downloadsCache)
             }
-        }.handleUnknownErrors { error ->
-            // The next attempt resolves the address again (a 403: expired, or another network), in a new YouTube
-            // session: a flagged one gives only the first megabyte of every address (renewSessionAfterRefusal)
-            uriCache.clear()
-            renewSessionAfterRefusal(error)
+            return ConditionalCacheDataSourceFactory(cached, http) { !it.isLocal }
         }
     }
+}
+
+private val DataSpec.mediaId: String
+    get() = key?.removePrefix("https://youtube.com/watch?v=") ?: error("A key must be set")
+
+/** Preserve the cache hole or requested interval. DefaultHttpDataSource builds the Range header from it. */
+private fun DataSpec.forStream(uri: Uri, meta: StreamMeta): DataSpec {
+    val stream = withUri(uri).withMediaUserAgent(meta.userAgent)
+    val remaining = (meta.contentLength ?: return stream) - position
+    if (remaining <= 0 || (length != C.LENGTH_UNSET.toLong() && length <= remaining)) return stream
+    return stream.subrange(0, remaining)
+}
+
+/** A legacy cache with the tail already on disk may only have its length in Room, even with holes. */
+private fun DataSpec.withCachedLength(cache: Cache, downloads: Cache?): DataSpec {
+    val id = key ?: return this
+    if (length != C.LENGTH_UNSET.toLong()) return this
+    fun Cache.knownSize() = ContentMetadata.getContentLength(getContentMetadata(id)).takeIf { it > 0 }
+    if (downloads?.knownSize() != null) return this
+    val total = cache.knownSize() ?: Database.contentLengthNow(mediaId) ?: return this
+    if (total <= position) return this
+    fun Cache.hasTail() = isCached(id, total - 1, 1) && !isCached(id, total, 1)
+    return if (cache.hasTail() || downloads?.hasTail() == true) subrange(0, total - position) else this
 }
 
 /** A stream address of YouTube that expires in less than 5 minutes (`expire`, epoch seconds). */

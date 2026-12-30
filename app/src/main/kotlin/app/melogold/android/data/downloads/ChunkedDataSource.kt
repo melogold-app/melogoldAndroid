@@ -7,6 +7,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
+import java.io.EOFException
 
 /** 4 MiB: googlevideo serves a range this size at full speed and throttles one long request. */
 const val DOWNLOAD_CHUNK_BYTES = 4L * 1024 * 1024
@@ -29,16 +30,16 @@ class ChunkedDataSource(
     private var chunkEnd = 0L
     private var chunkOpen = false
 
-    // Nothing read from the chunk just opened yet: an empty one ends the stream, not the loop
+    // Nothing read from the chunk just opened yet: never retry an empty response in a loop.
     private var chunkFresh = false
 
     override fun open(dataSpec: DataSpec): Long {
-        this.dataSpec = dataSpec
         position = dataSpec.position
         end = if (dataSpec.length == C.LENGTH_UNSET.toLong()) null else dataSpec.position + dataSpec.length
 
         transferInitializing(dataSpec)
         openChunk(dataSpec)
+        this.dataSpec = dataSpec
         transferStarted(dataSpec)
 
         return end?.let { it - dataSpec.position } ?: C.LENGTH_UNSET.toLong()
@@ -46,15 +47,19 @@ class ChunkedDataSource(
 
     private fun openChunk(spec: DataSpec) {
         val length = end?.let { minOf(chunkSize, it - position) } ?: chunkSize
-        val opened = upstream.open(spec.buildUpon().setPosition(position).setLength(length).build())
-        chunkOpen = true
+        val request = spec.buildUpon().setPosition(position).setLength(length).build()
+        chunkOpen = true // The upstream needs close() even if open() throws, including on later ranges.
+        val opened = upstream.open(request)
         chunkFresh = true
         chunkEnd = position + (if (opened == C.LENGTH_UNSET.toLong()) length else opened)
 
         // "bytes 0-4194303/7456789": the size of the whole resource
-        if (end == null) end = totalLength() ?: run {
+        val total = totalLength()
+        if (total != null) {
+            end = minOf(end ?: total, total)
+        } else if (end == null) {
             // No range support: this one response is the whole resource
-            if (opened != C.LENGTH_UNSET.toLong() && opened < length) chunkEnd else null
+            if (opened != C.LENGTH_UNSET.toLong() && opened < length) end = chunkEnd
         }
     }
 
@@ -80,7 +85,11 @@ class ChunkedDataSource(
                 bytesTransferred(read)
                 return read
             }
-            if (chunkFresh) return C.RESULT_END_OF_INPUT
+            if (chunkFresh) {
+                // A clean EOF here would make CacheDataSource record a truncated track as complete.
+                if (limit != null) throw EOFException("Empty range at $position before $limit")
+                return C.RESULT_END_OF_INPUT
+            }
 
             // This chunk is over: the next one, unless the resource is
             if (chunkOpen) {
